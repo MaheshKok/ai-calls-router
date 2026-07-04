@@ -8,6 +8,22 @@ Releases are automated by [release-please](https://github.com/googleapis/release
 from [Conventional Commit](https://www.conventionalcommits.org/) messages, so new
 entries are added here when a release pull request is merged.
 
+## [0.5.4](https://github.com/MaheshKok/ai-calls-router/compare/ai-calls-router-v0.5.3...ai-calls-router-v0.5.4) (2026-07-04)
+
+
+### Features
+
+* add tool_output_type column to metrics DB and dashboard ([5d45366](https://github.com/MaheshKok/ai-calls-router/commit/5d4536673caacf22520e15a103e9f67ae3444e2e))
+* context-window guard prevents 400 on overflow turns ([c18d2db](https://github.com/MaheshKok/ai-calls-router/commit/c18d2db0c8870a69db0390e8deb99e4657ebc10b))
+* **passthrough:** enable headroom text_ml compression; label dashboard column 'compressed' ([2c0f2ae](https://github.com/MaheshKok/ai-calls-router/commit/2c0f2aebde4cd96181ec7187fafbe012a10f65b6))
+* **routing:** context-window guard, 1M long-context opt-in, and compression telemetry ([b7b7c13](https://github.com/MaheshKok/ai-calls-router/commit/b7b7c13a359c25c3d0c170df38a531f7f26529c6))
+* **routing:** gate context-1m long-context opt-in for entitled plans ([1d54aa3](https://github.com/MaheshKok/ai-calls-router/commit/1d54aa3bf203c292bfd175a968840a16ee37d3c2))
+
+
+### Bug Fixes
+
+* **compression:** reconcile content_types tracking with per-block Anthropic cache ([51f64e2](https://github.com/MaheshKok/ai-calls-router/commit/51f64e24a8d3549864ddaba63591108785ee69fc))
+
 ## [Unreleased]
 
 ### Added
