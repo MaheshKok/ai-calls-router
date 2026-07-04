@@ -40,6 +40,7 @@ _NOOP = ShrinkStats(path="none", chars_before=0, chars_after=0)
 # the cache key, so any stale v1 entry is simply never hit.
 _ANTHROPIC_BLOCK_COMPRESSOR_VERSION = "anthropic-block-v2"
 _ANTHROPIC_BLOCK_CACHE_MAX = 4096
+_EXCLUDED_CONTENT_TYPE = "excluded"
 # Maps a block cache key to ``(compressed-text-or-None, content_types)``. A None
 # text caches the negative result so a repeated non-shrinking tool_result is not
 # recompressed every turn; the content_types ride alongside so a cache hit still
@@ -282,7 +283,11 @@ def _compress_anthropic_tool_result_block(
     )
     types = inner.content_types
     shrunk = _compressed_tool_content_by_id(compressed).get(call_id)
-    if not isinstance(shrunk, str) or len(shrunk) >= len(original_text):
+    if (
+        not isinstance(shrunk, str)
+        or _EXCLUDED_CONTENT_TYPE in types
+        or len(shrunk) >= len(original_text)
+    ):
         # No shrink: cache the negative (with its classification) so a
         # non-shrinking block is not recompressed but still reports its type.
         _cache_anthropic_block(key, (None, types))
