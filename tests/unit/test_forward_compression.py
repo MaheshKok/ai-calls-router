@@ -527,6 +527,20 @@ def test_anthropic_all_excluded_reports_content_types_at_noop(
     assert stats.content_types == ("excluded",)
 
 
+def test_anthropic_excluded_shorter_output_stays_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_compressor(monkeypatch, _typed_compressor(("excluded",), shrink=True))
+    body = _anthropic_body(("call_1", json.dumps([{"id": 1, "value": 2}])))
+
+    new_body, stats = forward_compression.compress_anthropic(body)
+
+    assert new_body is body
+    assert stats.path == "none"
+    assert stats.chars_saved == 0
+    assert stats.content_types == ("excluded",)
+
+
 def test_responses_propagates_content_types_on_shrink(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_compressor(monkeypatch, _typed_compressor(("smart_crusher",), shrink=True))
     _, stats = forward_compression.compress_responses(_responses_body(("call_1", "x" * 4000)))
