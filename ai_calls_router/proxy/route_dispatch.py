@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 
 from starlette.responses import JSONResponse, Response
@@ -138,25 +138,163 @@ def premium_guard_attempt(
     )
 
 
-def _context_overflow_attempt(decision: RouteDecision, session: str) -> RouteAttempt | None:
-    """Force premium when this session already filled the tier's context window.
+def _reserve_for(tier_cfg: JsonObject) -> int:
+    """Return the output tokens to reserve below a tier's context window.
 
-    Uses the prior turn's observed input+output (recorded after each completed
-    turn) to project the next turn's input; when that leaves no room for output
-    inside the tier's ``context_window`` it returns a premium-guard attempt so
-    the doomed routed hop is skipped. Returns None -- route normally -- for any
-    tier without a configured window or any session with no prior record. The
-    guard is an optimization above fail-open, never a correctness gate.
+    Uses the tier's ``max_tokens`` when it pins a positive budget, otherwise the
+    default reserve (the client may request a large budget the tier clamps later;
+    the guard only needs the trip point).
+
+    Args:
+        tier_cfg: Tier entry from config.yaml.
+
+    Returns:
+        The output-token reserve used to compute the overflow ceiling.
     """
-    window = decision.tier_cfg.get("context_window")
+    max_tokens = tier_cfg.get("max_tokens")
+    if isinstance(max_tokens, int) and max_tokens > 0:
+        return max_tokens
+    return _DEFAULT_OUTPUT_RESERVE
+
+
+def _tier_overflows(tier_cfg: JsonObject, session: str) -> bool:
+    """Return whether the session's next turn is projected to overflow this tier.
+
+    Returns False for a tier with no positive ``context_window`` -- the guard is
+    disabled there, so the tier is treated as fitting and left to fail-open.
+
+    Args:
+        tier_cfg: Tier entry whose ``context_window`` bounds the turn.
+        session: Stable per-conversation fingerprint.
+
+    Returns:
+        True when the projected next turn exceeds the tier's usable window.
+    """
+    window = tier_cfg.get("context_window")
     if not isinstance(window, int) or window <= 0:
-        return None
-    max_tokens = decision.tier_cfg.get("max_tokens")
-    reserve = (
-        max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else _DEFAULT_OUTPUT_RESERVE
+        return False
+    return context_budget.would_overflow(
+        session, context_window=window, output_reserve=_reserve_for(tier_cfg)
     )
-    if not context_budget.would_overflow(session, context_window=window, output_reserve=reserve):
+
+
+def _escalation_ladder(current_tier: str, settings: JsonObject) -> list[str]:
+    """Return the higher tiers to try before premium, closest rank first.
+
+    Derived from ``settings.tier_precedence`` (highest-to-lowest). Yields the
+    tiers ranked strictly above ``current_tier``, ordered from the one just above
+    it up toward -- but excluding -- premium, which is the caller's terminal
+    passthrough. Empty when the tier is unranked or already the top cheap tier.
+
+    Args:
+        current_tier: The tier the request originally routed to.
+        settings: The ``settings:`` section of config.yaml.
+
+    Returns:
+        Ordered candidate tier names, cheapest-capable first.
+    """
+    precedence = routing.tier_precedence(settings)
+    if current_tier not in precedence:
+        return []
+    higher = precedence[: precedence.index(current_tier)]
+    return [tier for tier in reversed(higher) if tier != "premium"]
+
+
+def _resolve_candidate(
+    routes: JsonObject, *, group: str, tier: str
+) -> tuple[JsonObject, routing.TierCredential] | None:
+    """Resolve an escalation candidate tier's config and credential.
+
+    Mirrors :func:`resolve_tier_config`'s agent-local-then-global tier lookup and
+    credential resolution. Returns None when the tier is unconfigured or has no
+    usable credential, so the caller skips it and keeps climbing the ladder.
+
+    Args:
+        routes: Parsed config.yaml mapping.
+        group: Agent group whose tier map to read.
+        tier: Candidate tier name.
+
+    Returns:
+        The candidate's ``(tier_cfg, credential)``, or None when unroutable.
+    """
+    tier_cfg = routing.agent_tier_config(routes, group, tier)
+    if tier_cfg is None:
+        tiers = routes.get("tiers")
+        tier_cfg = tiers.get(tier) if isinstance(tiers, dict) else None
+    if not isinstance(tier_cfg, dict):
         return None
+    settings_value = routes.get("settings")
+    settings_cfg: JsonObject = settings_value if isinstance(settings_value, dict) else {}
+    credential = routing.resolve_tier_credential(tier_cfg, settings_cfg)
+    if credential is None:
+        return None
+    return tier_cfg, credential
+
+
+def _escalate_to_fitting_tier(
+    decision: RouteDecision, session: str, *, group: str, routes: JsonObject
+) -> RouteDecision | None:
+    """Re-point the decision at the lowest higher tier whose window fits.
+
+    Walks the escalation ladder above the routed tier and returns the decision
+    repointed at the first configured, credential-resolvable tier whose context
+    window holds the projected turn. Returns None when no higher cheap tier fits,
+    leaving premium passthrough as the caller's terminal fallback.
+
+    Args:
+        decision: The overflowing routed decision to escalate.
+        session: Stable per-conversation fingerprint.
+        group: Agent group whose tiers to resolve candidates from.
+        routes: Parsed config.yaml mapping.
+
+    Returns:
+        A new decision on a fitting higher tier, or None when none fit.
+    """
+    for tier in _escalation_ladder(decision.tier, decision.settings):
+        candidate = _resolve_candidate(routes, group=group, tier=tier)
+        if candidate is None:
+            continue
+        tier_cfg, credential = candidate
+        if _tier_overflows(tier_cfg, session):
+            continue
+        logger.info(
+            "acr: context budget escalation tier=%s -> %s (fits window)", decision.tier, tier
+        )
+        return replace(decision, tier=tier, tier_cfg=tier_cfg, credential=credential)
+    return None
+
+
+def _context_budget_decision(
+    decision: RouteDecision,
+    session: str,
+    *,
+    group: str,
+    routes_loader: Callable[[], JsonObject],
+) -> RouteDecision | RouteAttempt:
+    """Resolve the serving tier for a routed turn under the context-window guard.
+
+    Keeps the originally routed tier when the session fits its window. Otherwise
+    escalates up the precedence ladder to the first higher tier that fits --
+    serving a cheaper model than premium whenever one can hold the turn -- and
+    only forces premium passthrough (``context_window_guard``) when no cheaper
+    tier can. This is an optimization above fail-open, never a correctness gate: a
+    tier without a configured window is treated as fitting and left to fail-open.
+
+    Args:
+        decision: The routable decision resolved by :func:`prepare_route`.
+        session: Stable per-conversation fingerprint (empty string skips the
+            guard, as an unknown session never trips :func:`_tier_overflows`).
+        group: Agent group whose tiers back the escalation ladder.
+        routes_loader: Loader for the parsed config, called only on overflow.
+
+    Returns:
+        The routed (possibly escalated) decision, or a premium-guard attempt.
+    """
+    if not _tier_overflows(decision.tier_cfg, session):
+        return decision
+    escalated = _escalate_to_fitting_tier(decision, session, group=group, routes=routes_loader())
+    if escalated is not None:
+        return escalated
     return premium_guard_attempt(
         reason="context_window_guard",
         requested_model=decision.requested_model,
@@ -440,6 +578,7 @@ async def try_anthropic_oauth_route(
         compress=bool(decision.settings.get("compress_routed", True)),
         enable_text_ml=bool(decision.tier_cfg.get("text_ml_compression")),
         prompt_cache=bool(decision.settings.get("anthropic_prompt_cache", False)),
+        read_dedupe=bool(decision.settings.get("anthropic_read_dedupe", False)),
         client=client,
     )
     duration = time.monotonic() - started
@@ -688,17 +827,23 @@ async def try_route(
 ) -> RouteAttempt:
     """Attempt to serve an adapter request on a routed tier.
 
-    Resolves the decision (:func:`prepare_route`), then dispatches to the native
-    Codex / OAuth Responses path or the LiteLLM engine. A failure during dispatch
-    falls back to premium passthrough while preserving the partial model.
+    Resolves the decision (:func:`prepare_route`), applies the context-budget
+    guard (:func:`_context_budget_decision`) which may escalate an overflowing
+    turn to a higher tier with room or force premium passthrough, then dispatches
+    the (possibly escalated) decision to the native Codex / OAuth Responses path
+    or the LiteLLM engine. A failure during dispatch falls back to premium
+    passthrough while preserving the partial model.
     """
     decision = prepare_route(body_bytes, adapter=adapter, group=group, routes_loader=routes_loader)
     if isinstance(decision, RouteAttempt):
         return decision
     session_id = session or ""
-    overflow = _context_overflow_attempt(decision, session_id)
-    if overflow is not None:
-        return overflow
+    resolved = _context_budget_decision(
+        decision, session_id, group=group, routes_loader=routes_loader
+    )
+    if isinstance(resolved, RouteAttempt):
+        return resolved
+    decision = resolved
     try:
         attempt = await try_native_or_oauth_route(
             decision,

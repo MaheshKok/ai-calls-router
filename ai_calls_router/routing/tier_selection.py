@@ -20,6 +20,33 @@ from ai_calls_router.routing.route_json import json_array, json_mapping
 if TYPE_CHECKING:
     from ai_calls_router._lib.types import JsonArray, JsonObject
 
+# Built-in highest-to-lowest tier ranking, used when settings.tier_precedence is
+# unset or fully malformed. "premium" is always the top rank and forces
+# passthrough; the cheap tiers descend from most to least capable.
+_DEFAULT_TIER_PRECEDENCE = ("premium", "structured", "code", "fast", "crud")
+
+
+def tier_precedence(settings: JsonObject) -> list[str]:
+    """Resolve the highest-to-lowest tier ranking from settings.
+
+    Reads ``settings.tier_precedence``, keeping only non-empty string entries,
+    and falls back to the built-in default when the key is unset or every entry
+    is malformed. The single source of the ranking so tier selection and the
+    context-budget escalation ladder cannot drift.
+
+    Args:
+        settings: The ``settings:`` section of config.yaml (may be empty).
+
+    Returns:
+        Ordered tier names from highest rank to lowest.
+    """
+    precedence = [
+        str(tier)
+        for tier in json_array(settings.get("tier_precedence"))
+        if isinstance(tier, str) and tier
+    ]
+    return precedence or list(_DEFAULT_TIER_PRECEDENCE)
+
 
 def _premium_aliases(settings: JsonObject) -> dict[str, str]:
     """Derive accepted aliases from the configured premium tool list.
@@ -189,12 +216,7 @@ def tier_for_tools(names: list[str], routes: JsonObject, *, group: str) -> str:
     """
     tools_map = agent_tools(routes, group)
     settings = json_mapping(routes.get("settings", None))
-    precedence_value = settings.get(
-        "tier_precedence", ["premium", "structured", "code", "fast", "crud"]
-    )
-    precedence = [
-        str(tier) for tier in json_array(precedence_value) if isinstance(tier, str) and tier
-    ] or ["premium", "structured", "code", "fast", "crud"]
+    precedence = tier_precedence(settings)
 
     tiers: set[str] = set()
     for name in names:

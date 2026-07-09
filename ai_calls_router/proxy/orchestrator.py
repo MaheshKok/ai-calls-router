@@ -282,6 +282,7 @@ async def _serve_premium_passthrough(
         # affected — code/JSON already compress losslessly.
         enable_text_ml=True,
         prompt_cache=bool(settings.get("anthropic_prompt_cache", False)),
+        read_dedupe=bool(settings.get("anthropic_read_dedupe", False)),
     )
     m.add_shrink(chars_before=shrink.chars_before, chars_after=shrink.chars_after)
     m.record_request(

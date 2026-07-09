@@ -197,6 +197,9 @@ max-complexity = 15
 "ai_calls_router/routing/compression.py" = [
     "PLC0415",  # headroom imported lazily inside _load_compressor (optional dep)
 ]
+"ai_calls_router/routing/forward_compression.py" = [
+    "PLC0415",  # headroom read lifecycle imported lazily (optional dep)
+]
 "ai_calls_router/routing/decide.py" = [
     "TRY300",  # try/except flow returns at end by design
 ]
