@@ -8,6 +8,14 @@ Releases are automated by [release-please](https://github.com/googleapis/release
 from [Conventional Commit](https://www.conventionalcommits.org/) messages, so new
 entries are added here when a release pull request is merged.
 
+## [0.5.5](https://github.com/MaheshKok/ai-calls-router/compare/ai-calls-router-v0.5.4...ai-calls-router-v0.5.5) (2026-07-09)
+
+
+### Features
+
+* **routing:** escalate overflowing context windows ([4760dda](https://github.com/MaheshKok/ai-calls-router/commit/4760dda3583992675bf663551964a04e6938ea18))
+* **routing:** prompt caching and context-aware escalation ([84a8dc3](https://github.com/MaheshKok/ai-calls-router/commit/84a8dc319ffa15ebce86a276f2d2a029345b5b80))
+
 ## [0.5.4](https://github.com/MaheshKok/ai-calls-router/compare/ai-calls-router-v0.5.3...ai-calls-router-v0.5.4) (2026-07-04)
 
 
