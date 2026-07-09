@@ -150,6 +150,59 @@ async def test_messages_call_swaps_model_strips_thinking_and_forwards_oauth() ->
 
 
 @pytest.mark.asyncio
+async def test_messages_call_adds_prompt_cache_when_enabled() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json=_ok_response())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await anthropic_oauth.messages_call(
+            body=_body(),
+            tier_cfg=_tier(),
+            oauth_headers={},
+            prompt_cache=True,
+            client=client,
+        )
+
+    sent = json.loads(captured[0].content)
+    assert sent["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.asyncio
+async def test_messages_call_forwards_read_dedupe_to_compressor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_compress(
+        payload: dict[str, object], *, enable_text_ml: bool = False, read_dedupe: bool = False
+    ) -> tuple[dict[str, object], object]:
+        captured["read_dedupe"] = read_dedupe
+        return payload, anthropic_oauth.shrink_stats.compute_shrink(
+            path="none", before=payload, after=payload
+        )
+
+    monkeypatch.setattr(anthropic_oauth, "compress_anthropic", _fake_compress)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_ok_response())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await anthropic_oauth.messages_call(
+            body=_body(),
+            tier_cfg=_tier(),
+            oauth_headers={},
+            compress=True,
+            read_dedupe=True,
+            client=client,
+        )
+
+    assert captured["read_dedupe"] is True
+
+
+@pytest.mark.asyncio
 async def test_messages_call_downgrades_xhigh_effort_for_sonnet() -> None:
     # Claude Code forwards output_config.effort='xhigh', which Sonnet rejects
     # (HTTP 400); the routed payload must downgrade it to a supported level.
@@ -470,7 +523,7 @@ async def test_messages_call_compresses_routed_payload_before_post_when_enabled(
     seen: list[dict[str, object]] = []
 
     def fake_compress(
-        body: dict[str, object], *, enable_text_ml: bool = False
+        body: dict[str, object], *, enable_text_ml: bool = False, read_dedupe: bool = False
     ) -> tuple[dict[str, object], anthropic_oauth.shrink_stats.ShrinkStats]:
         seen.append({"model": body.get("model"), "enable_text_ml": enable_text_ml})
         compressed = {**body, "_compressed": True}
@@ -541,7 +594,7 @@ async def test_messages_call_forwards_text_ml_flag_to_compressor(
     seen: list[bool] = []
 
     def fake_compress(
-        body: dict[str, object], *, enable_text_ml: bool = False
+        body: dict[str, object], *, enable_text_ml: bool = False, read_dedupe: bool = False
     ) -> tuple[dict[str, object], anthropic_oauth.shrink_stats.ShrinkStats]:
         seen.append(enable_text_ml)
         return body, anthropic_oauth.shrink_stats.ShrinkStats("none", 0, 0)

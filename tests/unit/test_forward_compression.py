@@ -12,6 +12,7 @@ depending on headroom's near-limit gating heuristics.
 from __future__ import annotations
 
 import json
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -151,6 +152,158 @@ def test_prompt_cache_opt_in_reserializes_anthropic_body_without_shrink(
     sent = json.loads(out)
     assert sent["cache_control"] == {"type": "ephemeral"}
     assert stats.path == "none"
+
+
+# ── read-dedupe (Read lifecycle) contract ──────────────────────────────────
+
+_BIG_READ = "src line\n" * 80  # > headroom min_size_bytes (512) so a superseded read collapses
+
+
+def _anthropic_read_body(path: str, *read_ids: str) -> JsonObject:
+    """Anthropic body: N native Read tool_use of one file + a tool_result each."""
+    messages: list[JsonObject] = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    for rid in read_ids:
+        messages.append(
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": rid, "name": "Read", "input": {"file_path": path}}
+                ],
+            }
+        )
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": rid, "content": f"{_BIG_READ}{rid}"}
+                ],
+            }
+        )
+    return {"model": "claude-test", "max_tokens": 1000, "messages": messages}
+
+
+def test_read_dedupe_collapses_superseded_read_via_real_lifecycle() -> None:
+    # Spec: the earlier Read of a re-read file collapses to a marker; the latest
+    # Read is untouched; the input body is never mutated. Real headroom lifecycle.
+    pytest.importorskip("headroom.transforms.read_lifecycle")
+    body = _anthropic_read_body("/a.py", "r1", "r2")
+    first_before = body["messages"][2]["content"][0]["content"]
+    latest_before = body["messages"][4]["content"][0]["content"]
+
+    out, stats = forward_compression.compress_anthropic(body, read_dedupe=True)
+
+    assert stats.chars_saved > 0
+    assert out["messages"][2]["content"][0]["content"] != first_before
+    assert "superseded" in out["messages"][2]["content"][0]["content"]
+    assert out["messages"][4]["content"][0]["content"] == latest_before
+    assert body["messages"][2]["content"][0]["content"] == first_before
+
+
+def test_read_dedupe_is_deterministic_across_turns() -> None:
+    # Cache safety: the same history yields byte-identical output every call.
+    pytest.importorskip("headroom.transforms.read_lifecycle")
+    first, _ = forward_compression.compress_anthropic(
+        _anthropic_read_body("/a.py", "r1", "r2"), read_dedupe=True
+    )
+    second, _ = forward_compression.compress_anthropic(
+        _anthropic_read_body("/a.py", "r1", "r2"), read_dedupe=True
+    )
+    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+def test_read_dedupe_off_leaves_superseded_read_byte_identical() -> None:
+    pytest.importorskip("headroom.transforms.read_lifecycle")
+    body = _anthropic_read_body("/a.py", "r1", "r2")
+
+    out, stats = forward_compression.compress_anthropic(body, read_dedupe=False)
+
+    assert out is body
+    assert stats.path == "none"
+
+
+def test_read_dedupe_forwards_lifecycle_result_downstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_compressor(monkeypatch, _identity)
+    body = _anthropic_body(("r1", _BIG_READ), ("r2", _BIG_READ))
+    collapsed = json.loads(json.dumps(body["messages"]))
+    collapsed[2]["content"][0]["content"] = "MARK"
+    monkeypatch.setattr(forward_compression, "_run_read_lifecycle", lambda _m: collapsed)
+
+    out, stats = forward_compression.compress_anthropic(body, read_dedupe=True)
+
+    assert out["messages"][2]["content"][0]["content"] == "MARK"
+    assert stats.path == "compress"
+    assert stats.chars_saved > 0
+
+
+def test_read_dedupe_relays_unchanged_when_lifecycle_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_compressor(monkeypatch, _identity)
+    monkeypatch.setattr(forward_compression, "_run_read_lifecycle", lambda _m: None)
+    body = _anthropic_body(("r1", "x"))
+
+    out, stats = forward_compression.compress_anthropic(body, read_dedupe=True)
+
+    assert out is body
+    assert stats.path == "none"
+
+
+def test_read_dedupe_off_does_not_invoke_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_compressor(monkeypatch, _identity)
+
+    def _explode(_m: object) -> list[JsonObject]:
+        raise AssertionError("lifecycle ran with read_dedupe off")
+
+    monkeypatch.setattr(forward_compression, "_run_read_lifecycle", _explode)
+
+    out, _ = forward_compression.compress_anthropic(_anthropic_body(("r1", "x")), read_dedupe=False)
+    assert out is not None
+
+
+def test_read_dedupe_flag_propagates_through_forward_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, bool] = {}
+
+    def _spy(_m: object) -> None:
+        seen["called"] = True
+        return
+
+    monkeypatch.setattr(forward_compression, "_run_read_lifecycle", _spy)
+    raw = json.dumps(_anthropic_body(("r1", "x"))).encode()
+
+    forward_compression.compress_forward_body(
+        raw,
+        request_path="/v1/messages",
+        upstream="https://api.anthropic.com",
+        read_dedupe=True,
+    )
+
+    assert seen.get("called") is True
+
+
+def test_run_read_lifecycle_fails_open_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    read_lifecycle = pytest.importorskip("headroom.transforms.read_lifecycle")
+
+    class _Boom:
+        def __init__(self, *_a: object, **_k: object) -> None: ...
+
+        def apply(self, *_a: object, **_k: object) -> object:
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(read_lifecycle, "ReadLifecycleManager", _Boom)
+
+    assert forward_compression._run_read_lifecycle([{"role": "user", "content": "x"}]) is None
+
+
+def test_run_read_lifecycle_returns_none_when_headroom_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "headroom.transforms.read_lifecycle", None)
+
+    assert forward_compression._run_read_lifecycle([{"role": "user", "content": "x"}]) is None
 
 
 # ── skip / fail-open contract (no compressor stub needed) ──────────────────

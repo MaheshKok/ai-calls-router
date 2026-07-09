@@ -27,7 +27,10 @@ from ai_calls_router.routing.config_schema import (
     parse_tier_config,
 )
 from ai_calls_router.routing.engine import prepare_routed_body
-from ai_calls_router.routing.forward_compression import compress_anthropic
+from ai_calls_router.routing.forward_compression import (
+    apply_anthropic_prompt_cache,
+    compress_anthropic,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -247,6 +250,8 @@ async def messages_call(
     oauth_headers: Mapping[str, str],
     compress: bool = False,
     enable_text_ml: bool = False,
+    prompt_cache: bool = False,
+    read_dedupe: bool = False,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[JsonObject, tuple[int, int, int, int], shrink_stats.ShrinkStats] | None:
     """POST a model-swapped Anthropic Messages body to the subscription endpoint.
@@ -271,6 +276,9 @@ async def messages_call(
             uncompressed with a no-op shrink stat.
         enable_text_ml: Opt this tier into headroom's lossy ML plain-text
             compressor; off by default so only lossless compressors run.
+        prompt_cache: Add Anthropic automatic prompt caching when safe.
+        read_dedupe: Collapse stale/superseded Read tool_result blocks via
+            headroom's Read lifecycle before block compression; off by default.
         client: Optional shared HTTP client for tests or server reuse.
 
     Returns:
@@ -284,9 +292,13 @@ async def messages_call(
         {**prepare_routed_body(body, tier_cfg), "model": native_model_id(tier_cfg)},
     )
     if compress:
-        payload, shrink = compress_anthropic(payload, enable_text_ml=enable_text_ml)
+        payload, shrink = compress_anthropic(
+            payload, enable_text_ml=enable_text_ml, read_dedupe=read_dedupe
+        )
     else:
         shrink = shrink_stats.compute_shrink(path="none", before=payload, after=payload)
+    if prompt_cache:
+        payload, _ = apply_anthropic_prompt_cache(payload)
     headers = _forward_headers(
         oauth_headers,
         keep_long_context=parse_tier_config(tier_cfg).supports_long_context,

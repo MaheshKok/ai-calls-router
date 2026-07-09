@@ -172,6 +172,8 @@ class _UsageCapture:
     def _apply_usage_payload(self, payload: JsonValue) -> None:
         if not isinstance(payload, dict):
             return
+        # Usage may be top-level, nested under Anthropic message, or nested under
+        # OpenAI Responses response; _apply_usage owns the cache_read subtraction.
         usage = payload.get("usage")
         if isinstance(usage, dict):
             self._apply_usage(usage)
@@ -180,11 +182,30 @@ class _UsageCapture:
             message_usage = message.get("usage")
             if isinstance(message_usage, dict):
                 self._apply_usage(message_usage)
+        response = payload.get("response")
+        if isinstance(response, dict):
+            response_usage = response.get("usage")
+            if isinstance(response_usage, dict):
+                self._apply_usage(response_usage)
 
     def _apply_usage(self, usage: JsonObject) -> None:
+        # The cache_read subtraction below only fires when input_tokens_details is
+        # present, which is the OpenAI Responses shape: it reports cached_tokens as
+        # a SUBSET already counted inside input_tokens, so we subtract to avoid
+        # double-counting. Anthropic has no input_tokens_details and reports
+        # cache_read_input_tokens as a separate bucket already excluded from
+        # input_tokens, so cache_read stays None and no subtraction happens.
+        cache_read: int | None = None
+        details = usage.get("input_tokens_details")
+        if isinstance(details, dict):
+            cache_read = jsonnum.int_value(details.get("cached_tokens"), minimum=0)
+            self._usage["cache_read_input_tokens"] = cache_read
         for key in _USAGE_KEYS:
             if key in usage:
-                self._usage[key] = jsonnum.int_value(usage.get(key, 0), minimum=0)
+                value = jsonnum.int_value(usage.get(key, 0), minimum=0)
+                if key == "input_tokens" and cache_read is not None:
+                    value = max(value - cache_read, 0)
+                self._usage[key] = value
 
 
 def _finish_capture(

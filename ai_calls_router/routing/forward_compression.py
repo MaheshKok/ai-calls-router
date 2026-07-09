@@ -418,8 +418,43 @@ def _collect_anthropic_compressed_blocks(
     return by_id, saw_tool_result, tuple(dict.fromkeys(all_types))
 
 
+def _run_read_lifecycle(messages: list[JsonObject]) -> list[JsonObject] | None:
+    """Collapse stale/superseded Read outputs via headroom's Read lifecycle.
+
+    Runs headroom's ``ReadLifecycleManager`` with superseded collapsing enabled
+    over the message list, replacing redundant/stale ``Read`` tool_result content
+    with a compact deterministic marker. ``frozen_message_count`` is 0: collapsing
+    is applied uniformly every turn, so a given history yields identical bytes and
+    the cached prefix stays stable after the one-time rewrite a read incurs when
+    it first becomes superseded. Best-effort -- a missing headroom, or any
+    lifecycle error, returns None so the caller relays the messages unchanged.
+
+    Args:
+        messages: Anthropic-format message list (never mutated by this proxy).
+
+    Returns:
+        The rewritten message list, or None when the lifecycle is unavailable or
+        raised.
+    """
+    try:
+        from headroom.config import ReadLifecycleConfig  # pyrefly: ignore[missing-import]
+        from headroom.transforms.read_lifecycle import (  # pyrefly: ignore[missing-import]
+            ReadLifecycleManager,
+        )
+    except ImportError:
+        logger.debug("headroom read lifecycle unavailable; skipping read-dedupe")
+        return None
+    config = ReadLifecycleConfig(enabled=True, compress_stale=True, compress_superseded=True)
+    try:
+        result = ReadLifecycleManager(config).apply(messages, frozen_message_count=0)
+    except Exception:
+        logger.exception("read-dedupe lifecycle failed; relaying messages unchanged")
+        return None
+    return cast("list[JsonObject]", result.messages)
+
+
 def compress_anthropic(
-    body: JsonObject, *, enable_text_ml: bool = False
+    body: JsonObject, *, enable_text_ml: bool = False, read_dedupe: bool = False
 ) -> tuple[JsonObject, ShrinkStats]:
     """Compress the tool_result text of an Anthropic Messages body.
 
@@ -437,6 +472,9 @@ def compress_anthropic(
         body: Anthropic Messages request body (never mutated).
         enable_text_ml: Opt into headroom's lossy ML plain-text compressor; off
             by default so only lossless compressors run.
+        read_dedupe: Collapse stale/superseded Read tool_result blocks via
+            headroom's Read lifecycle before block compression; off by default.
+            Deterministic, so the cached prefix stays stable turn-over-turn.
 
     Returns:
         A new body with compressed tool_result content and a ShrinkStats, or the
@@ -446,6 +484,10 @@ def compress_anthropic(
     if not isinstance(messages, list):
         return body, _NOOP
     typed_messages = cast("list[JsonObject]", messages)
+    if read_dedupe:
+        deduped = _run_read_lifecycle(typed_messages)
+        if deduped is not None:
+            typed_messages = deduped
     model = _model_of(body)
     compressor_version = (
         f"{_ANTHROPIC_BLOCK_COMPRESSOR_VERSION}:model={model}:text_ml={int(enable_text_ml)}"
@@ -457,14 +499,17 @@ def compress_anthropic(
         compressor_version=compressor_version,
         enable_text_ml=enable_text_ml,
     )
-    if not by_id:
+    final_messages = cast(
+        "JsonArray",
+        _apply_anthropic_tool_results(typed_messages, by_id) if by_id else typed_messages,
+    )
+    if final_messages is messages:
         if saw_tool_result:
             return body, shrink_stats.compute_shrink(
                 path="none", before=body, after=body, content_types=types
             )
         return body, _NOOP
-    new_messages = _apply_anthropic_tool_results(typed_messages, by_id)
-    new_body = {**body, "messages": new_messages}
+    new_body = {**body, "messages": final_messages}
     stats = shrink_stats.compute_shrink(
         path="compress", before=body, after=new_body, content_types=types
     )
@@ -580,7 +625,11 @@ def compress_responses(
 
 
 def _dispatch(
-    body: JsonObject, request_path: str, *, enable_text_ml: bool = False
+    body: JsonObject,
+    request_path: str,
+    *,
+    enable_text_ml: bool = False,
+    read_dedupe: bool = False,
 ) -> tuple[JsonObject, ShrinkStats]:
     """Route a parsed body to the per-wire compressor for its request path."""
     if request_path == "/v1/chat/completions":
@@ -588,7 +637,7 @@ def _dispatch(
     if request_path == "/v1/responses":
         return compress_responses(body, enable_text_ml=enable_text_ml)
     if request_path == "/v1/messages":
-        return compress_anthropic(body, enable_text_ml=enable_text_ml)
+        return compress_anthropic(body, enable_text_ml=enable_text_ml, read_dedupe=read_dedupe)
     return body, _NOOP
 
 
@@ -599,6 +648,7 @@ def compress_forward_body(
     upstream: str,
     enable_text_ml: bool = False,
     prompt_cache: bool = False,
+    read_dedupe: bool = False,
 ) -> tuple[bytes, ShrinkStats]:
     """Compress a forwardable request body, skipping DeepSeek upstreams.
 
@@ -616,6 +666,8 @@ def compress_forward_body(
             by default so premium passthrough stays lossless.
         prompt_cache: Add Anthropic automatic prompt caching to a Messages body
             that does not already declare a cache policy; off by default.
+        read_dedupe: Collapse stale/superseded Read tool_result blocks on a
+            Messages body via headroom's Read lifecycle; off by default.
 
     Returns:
         A pair of the (possibly re-serialized) body bytes and a ShrinkStats.
@@ -633,7 +685,12 @@ def compress_forward_body(
         cache_body = parsed
         if prompt_cache and request_path == "/v1/messages":
             cache_body, cache_applied = apply_anthropic_prompt_cache(parsed)
-        new_body, stats = _dispatch(cache_body, request_path, enable_text_ml=enable_text_ml)
+        new_body, stats = _dispatch(
+            cache_body,
+            request_path,
+            enable_text_ml=enable_text_ml,
+            read_dedupe=read_dedupe,
+        )
     except Exception:
         logger.exception("forward compression failed; sending body uncompressed")
         return body_bytes, _NOOP

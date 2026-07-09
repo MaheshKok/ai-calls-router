@@ -40,6 +40,7 @@ from ai_calls_router.routing.tier_selection import (
     lookup_tool,
     pending_tool_names,
     tier_for_tools,
+    tier_precedence,
 )
 
 if TYPE_CHECKING:
@@ -65,6 +66,7 @@ __all__ = [
     "resolve_api_key",
     "resolve_tier_credential",
     "tier_for_tools",
+    "tier_precedence",
     "with_agent_compat",
 ]
 

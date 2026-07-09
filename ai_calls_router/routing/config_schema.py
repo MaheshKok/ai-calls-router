@@ -117,6 +117,17 @@ class SettingsConfig(_SchemaModel):
     env_file: str | None = Field(default=None, min_length=1)
     tier_precedence: list[str] | None = None
     compress_routed: bool | None = None
+    anthropic_prompt_cache: bool | None = None
+    # Collapse redundant Read tool_result blocks on Anthropic Messages bodies via
+    # headroom's Read lifecycle. Enables BOTH lifecycle collapses: STALE (a file
+    # later edited) and SUPERSEDED (a file re-read later). Only native `Read` tool
+    # calls are recognized -- MCP reads (e.g. mcp__lean-ctx__ctx_read) are invisible
+    # to the lifecycle and pass through untouched. Default None/False:
+    # cache-affecting, so opt-in. The collapse is deterministic, but on first
+    # enable every already-stale/superseded read across history collapses at once,
+    # each a one-time prefix rewrite from its position -- measure cache_read before
+    # defaulting on.
+    anthropic_read_dedupe: bool | None = None
     premium_tools: list[str] | None = None
     # Whether premium (Opus) passthrough keeps Claude Code's context-1m
     # long-context opt-in. Default None/False: passthrough strips the beta and
