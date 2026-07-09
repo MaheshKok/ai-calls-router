@@ -172,6 +172,8 @@ class _UsageCapture:
     def _apply_usage_payload(self, payload: JsonValue) -> None:
         if not isinstance(payload, dict):
             return
+        # Usage may be top-level, nested under Anthropic message, or nested under
+        # OpenAI Responses response; _apply_usage owns the cache_read subtraction.
         usage = payload.get("usage")
         if isinstance(usage, dict):
             self._apply_usage(usage)
